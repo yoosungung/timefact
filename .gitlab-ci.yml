@@ -1,0 +1,516 @@
+stages:
+  - build
+  - deploy
+
+variables:
+  # =================================================================================
+  # 공통 변수
+  # =================================================================================
+  NCP_REGISTRY_URL: $NCP_REGISTRY_URL # e.g., example.kr.ncr.ntruss.com
+  KUBE_NAMESPACE: ax1
+  IMAGE_PULL_SECRET: ncp-registry-secret
+
+  # =================================================================================
+  # Backend 변수
+  # =================================================================================
+  BACKEND_IMAGE_NAME: timefact-backend
+  BACKEND_IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+  BACKEND_DEPLOYMENT_NAME: timefact-backend
+  BACKEND_CONTAINER_NAME: timefact-backend
+  BACKEND_SERVICE_NAME: timefact-backend
+  BACKEND_SERVICE_PORT: "8000"
+  BACKEND_CONFIGMAP_NAME: timefact-backend-config
+  BACKEND_SECRET_NAME: timefact-backend-secret
+  BACKEND_IMAGE_PULL_SECRET: $IMAGE_PULL_SECRET
+
+  # Backend 환경 변수 (GitLab CI/CD Variables에서 오버라이드 가능)
+  PROJECT_NAME: "TimeFact"
+  BACKEND_CORS_ORIGINS: '["http://timefact.didim365.ai"]'
+  SECRET_KEY: "TimeFact2601!"
+  DATABASE_URL: "sqlite+aiosqlite:////data/timefact.db"
+
+  # =================================================================================
+  # Frontend 변수
+  # =================================================================================
+  FRONTEND_IMAGE_NAME: timefact-frontend
+  FRONTEND_IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+  FRONTEND_DEPLOYMENT_NAME: timefact-frontend
+  FRONTEND_API_SERVER_URL: "http://$BACKEND_SERVICE_NAME.$KUBE_NAMESPACE.svc.cluster.local:$BACKEND_SERVICE_PORT"
+
+# =================================================================================
+# Frontend Build Job
+# =================================================================================
+build:frontend:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+    DOCKER_HOST: "tcp://docker:2375"
+  before_script:
+    - echo "Waiting for Docker daemon to be ready..."
+    - until docker info; do sleep 1; done
+    - echo "Docker daemon is ready!"
+    - echo "$NCLOUD_SECRET_KEY" | docker login $NCP_REGISTRY_URL -u "$NCLOUD_ACCESS_KEY" --password-stdin
+  script:
+    - cd frontend
+    - |
+      docker build \
+        --build-arg VITE_API_BASE_URL=${VITE_API_BASE_URL:-https://timefact.didim365.ai} \
+        --build-arg API_SERVER_URL=${API_SERVER_URL:-http://timefact-backend.ax1.svc.cluster.local:8000} \
+        -t $NCP_REGISTRY_URL/$FRONTEND_IMAGE_NAME:$FRONTEND_IMAGE_TAG \
+        -t $NCP_REGISTRY_URL/$FRONTEND_IMAGE_NAME:latest \
+        -f Dockerfile .
+    - docker push $NCP_REGISTRY_URL/$FRONTEND_IMAGE_NAME:$FRONTEND_IMAGE_TAG
+    - docker push $NCP_REGISTRY_URL/$FRONTEND_IMAGE_NAME:latest
+  only:
+    - main
+    - develop
+
+# =================================================================================
+# Backend Build Job
+# =================================================================================
+build:backend:
+  stage: build
+  image: docker:24.0.5
+  services:
+    - docker:24.0.5-dind
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+    DOCKER_HOST: "tcp://docker:2375"
+  before_script:
+    - echo "Waiting for Docker daemon to be ready..."
+    - until docker info; do sleep 1; done
+    - echo "Docker daemon is ready!"
+    - echo "Logging in to NCP Container Registry..."
+    - 'echo "$NCLOUD_SECRET_KEY" | docker login $NCP_REGISTRY_URL -u $NCLOUD_ACCESS_KEY --password-stdin'
+  script:
+    - cd backend
+    - docker build -t "$NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:$BACKEND_IMAGE_TAG" -f Dockerfile .
+    - docker tag "$NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:$BACKEND_IMAGE_TAG" "$NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:latest"
+    - docker push "$NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:$BACKEND_IMAGE_TAG"
+    - docker push "$NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:latest"
+  only:
+    - main
+    - master
+
+# =================================================================================
+# Frontend Deploy Job
+# =================================================================================
+deploy:frontend:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  needs:
+    - build:frontend
+  before_script:
+    # kubeconfig는 GitLab CI/CD 변수에서 KUBECONFIG_FILE로 설정
+    - mkdir -p ~/.kube
+    - echo "$KUBECONFIG_FILE" | base64 -d > ~/.kube/config
+    - chmod 600 ~/.kube/config
+  script:
+    # Namespace 확인 및 생성
+    - echo "Checking Kubernetes Namespace..."
+    - |
+      if kubectl get namespace $KUBE_NAMESPACE >/dev/null 2>&1; then
+        echo "Namespace $KUBE_NAMESPACE already exists."
+      else
+        echo "Namespace $KUBE_NAMESPACE does not exist. Creating..."
+        kubectl create namespace $KUBE_NAMESPACE
+        echo "Namespace $KUBE_NAMESPACE created."
+      fi
+
+    - echo "Checking Kubernetes Deployment..."
+    - echo "Namespace - $KUBE_NAMESPACE"
+    - echo "Deployment - $FRONTEND_DEPLOYMENT_NAME"
+    - echo "New Image - $NCP_REGISTRY_URL/$FRONTEND_IMAGE_NAME:$FRONTEND_IMAGE_TAG"
+
+    # Image Pull Secret 확인 및 생성/업데이트
+    - echo "Checking image pull secret for NCP Private Container Registry..."
+    - |
+      if kubectl get secret $IMAGE_PULL_SECRET -n $KUBE_NAMESPACE >/dev/null 2>&1; then
+        echo "Secret exists. Checking docker configuration..."
+        echo "Secret exists. Skipping creation."
+      else
+        echo "Secret does not exist. Creating new secret..."
+        kubectl create secret docker-registry $IMAGE_PULL_SECRET \
+          --docker-server=$NCP_REGISTRY_URL \
+          --docker-username=$NCLOUD_ACCESS_KEY \
+          --docker-password=$NCLOUD_SECRET_KEY \
+          --namespace=$KUBE_NAMESPACE
+        echo "Secret created."
+      fi
+
+    # ConfigMap 업데이트 (환경변수)
+    - |
+      kubectl create configmap $FRONTEND_DEPLOYMENT_NAME-config \
+        --from-literal=API_SERVER_URL=$FRONTEND_API_SERVER_URL \
+        --namespace=$KUBE_NAMESPACE \
+        --dry-run=client -o yaml | kubectl apply -f -
+
+    # Deployment 존재 여부 확인 및 생성/업데이트
+    - |
+      if kubectl get deployment $FRONTEND_DEPLOYMENT_NAME -n $KUBE_NAMESPACE >/dev/null 2>&1; then
+        echo "Deployment exists. Updating image..."
+        kubectl set image deployment/$FRONTEND_DEPLOYMENT_NAME $FRONTEND_DEPLOYMENT_NAME=$NCP_REGISTRY_URL/$FRONTEND_IMAGE_NAME:$FRONTEND_IMAGE_TAG -n $KUBE_NAMESPACE
+        
+        # 환경 변수 업데이트 (ConfigMap)
+        kubectl set env deployment/$FRONTEND_DEPLOYMENT_NAME --from=configmap/$FRONTEND_DEPLOYMENT_NAME-config -n $KUBE_NAMESPACE
+      else
+        echo "Deployment does not exist. Creating new deployment..."
+        cat <<EOF | kubectl apply -f -
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: $FRONTEND_DEPLOYMENT_NAME
+        namespace: $KUBE_NAMESPACE
+        labels:
+          app: $FRONTEND_DEPLOYMENT_NAME
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: $FRONTEND_DEPLOYMENT_NAME
+        template:
+          metadata:
+            labels:
+              app: $FRONTEND_DEPLOYMENT_NAME
+          spec:
+            containers:
+            - name: $FRONTEND_DEPLOYMENT_NAME
+              image: $NCP_REGISTRY_URL/$FRONTEND_IMAGE_NAME:$FRONTEND_IMAGE_TAG
+              ports:
+              - containerPort: 80
+              envFrom:
+              - configMapRef:
+                  name: $FRONTEND_DEPLOYMENT_NAME-config
+              resources:
+                requests:
+                  memory: "128Mi"
+                  cpu: "100m"
+                limits:
+                  memory: "256Mi"
+                  cpu: "500m"
+              livenessProbe:
+                httpGet:
+                  path: /
+                  port: 80
+                initialDelaySeconds: 10
+                periodSeconds: 10
+              readinessProbe:
+                httpGet:
+                  path: /
+                  port: 80
+                initialDelaySeconds: 5
+                periodSeconds: 5
+            imagePullSecrets:
+            - name: $IMAGE_PULL_SECRET
+      EOF
+      fi
+
+    # ClusterIP Service 적용 (Ingress를 통한 외부 노출)
+    - |
+      cat <<EOF | kubectl apply -f -
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: $FRONTEND_DEPLOYMENT_NAME-lb
+        namespace: $KUBE_NAMESPACE
+      spec:
+        type: ClusterIP
+        selector:
+          app: $FRONTEND_DEPLOYMENT_NAME
+        ports:
+        - name: http
+          port: 80
+          targetPort: 80
+          protocol: TCP
+      EOF
+
+    # cert-manager 설치 확인 및 설치
+    - echo "Checking cert-manager installation..."
+    - |
+      if ! kubectl get namespace cert-manager >/dev/null 2>&1; then
+        echo "Installing cert-manager..."
+        kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.13.2/cert-manager.yaml
+        echo "Waiting for cert-manager to be ready..."
+        kubectl wait --for=condition=ready pod -l app.kubernetes.io/instance=cert-manager -n cert-manager --timeout=300s
+      else
+        echo "cert-manager already installed"
+      fi
+
+    # ClusterIssuer 설정
+    - echo "Creating ClusterIssuer for Let's Encrypt..."
+    - |
+      cat <<EOF | kubectl apply -f -
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: letsencrypt-prod
+      spec:
+        acme:
+          server: https://acme-v02.api.letsencrypt.org/directory
+          email: suyoo@didim365.com
+          privateKeySecretRef:
+            name: letsencrypt-prod-account-key
+          solvers:
+          - http01:
+              ingress:
+                class: nginx
+      EOF
+
+    # Ingress 생성 또는 업데이트
+    - echo "Checking Kubernetes Ingress..."
+    - |
+      cat <<EOF | kubectl apply -f -
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: timefact-ingress
+        namespace: $KUBE_NAMESPACE
+        annotations:
+          nginx.ingress.kubernetes.io/ssl-redirect: "true"
+          cert-manager.io/cluster-issuer: "letsencrypt-prod"
+      spec:
+        ingressClassName: nginx
+        tls:
+        - hosts:
+          - timefact.didim365.ai
+          secretName: timefact-tls
+        rules:
+        - host: timefact.didim365.ai
+          http:
+            paths:
+            - path: /api
+              pathType: Prefix
+              backend:
+                service:
+                  name: $BACKEND_SERVICE_NAME
+                  port:
+                    number: $BACKEND_SERVICE_PORT
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: $FRONTEND_DEPLOYMENT_NAME-lb
+                  port:
+                    number: 80
+      EOF
+
+    # Rollout 대기
+    - kubectl rollout status deployment/$FRONTEND_DEPLOYMENT_NAME --namespace=$KUBE_NAMESPACE --timeout=300s
+
+    # 배포 결과 확인
+    - kubectl get pods -l app=$FRONTEND_DEPLOYMENT_NAME --namespace=$KUBE_NAMESPACE
+    - kubectl get svc $FRONTEND_DEPLOYMENT_NAME-lb --namespace=$KUBE_NAMESPACE
+  only:
+    - main
+  environment:
+    name: production
+
+# =================================================================================
+# Backend Deploy Job
+# =================================================================================
+deploy:backend:
+  stage: deploy
+  image:
+    name: bitnami/kubectl:latest
+    entrypoint: [""]
+  needs:
+    - build:backend
+  before_script:
+    # Namespace 확인 및 생성 (먼저 실행)
+    - echo "Checking Kubernetes Namespace..."
+    - |
+      if kubectl get namespace $KUBE_NAMESPACE >/dev/null 2>&1; then
+        echo "Namespace $KUBE_NAMESPACE already exists."
+      else
+        echo "Namespace $KUBE_NAMESPACE does not exist. Creating..."
+        kubectl create namespace $KUBE_NAMESPACE
+        echo "Namespace $KUBE_NAMESPACE created."
+      fi
+    # Image Pull Secret 확인 및 생성/업데이트
+    - echo "Checking image pull secret for NCP Private Container Registry..."
+    - |
+      if kubectl get secret $BACKEND_IMAGE_PULL_SECRET -n $KUBE_NAMESPACE >/dev/null 2>&1; then
+        echo "Secret exists. Checking docker configuration..."
+        EXISTING_SERVER=$(kubectl get secret $BACKEND_IMAGE_PULL_SECRET -n $KUBE_NAMESPACE -o jsonpath='{.data.\.dockerconfigjson}' | base64 -d | grep -o '"'$NCP_REGISTRY_URL'"' || echo "")
+        EXISTING_USER=$(kubectl get secret $BACKEND_IMAGE_PULL_SECRET -n $KUBE_NAMESPACE -o jsonpath='{.data.\.dockerconfigjson}' | base64 -d | grep -o '"'$NCLOUD_ACCESS_KEY'"' || echo "")
+        
+        if [ -z "$EXISTING_SERVER" ] || [ -z "$EXISTING_USER" ]; then
+          echo "Docker configuration differs. Recreating secret..."
+          kubectl delete secret $BACKEND_IMAGE_PULL_SECRET -n $KUBE_NAMESPACE
+          kubectl create secret docker-registry $BACKEND_IMAGE_PULL_SECRET \
+            --docker-server="$NCP_REGISTRY_URL" \
+            --docker-username="$NCLOUD_ACCESS_KEY" \
+            --docker-password="$NCLOUD_SECRET_KEY" \
+            --namespace="$KUBE_NAMESPACE"
+          echo "Secret recreated with new configuration."
+        else
+          echo "Secret exists with correct configuration. Skipping creation."
+        fi
+      else
+        echo "Secret does not exist. Creating new secret..."
+        kubectl create secret docker-registry $BACKEND_IMAGE_PULL_SECRET \
+          --docker-server=$NCP_REGISTRY_URL \
+          --docker-username=$NCLOUD_ACCESS_KEY \
+          --docker-password=$NCLOUD_SECRET_KEY \
+          --namespace=$KUBE_NAMESPACE
+        echo "Secret created."
+      fi
+
+    # PVC 확인 및 생성
+    - echo "Checking PVC..."
+    - |
+      if kubectl get pvc timefact-backend-pvc -n $KUBE_NAMESPACE >/dev/null 2>&1; then
+        echo "PVC timefact-backend-pvc already exists."
+      else
+        echo "PVC timefact-backend-pvc does not exist. Creating..."
+        cat <<EOF | kubectl apply -f -
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: timefact-backend-pvc
+        namespace: $KUBE_NAMESPACE
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+      EOF
+        echo "PVC created."
+      fi
+
+    # ConfigMap 생성 또는 업데이트
+    - echo "Creating/updating ConfigMap for application environment variables..."
+    - |
+      if kubectl get configmap $BACKEND_CONFIGMAP_NAME -n $KUBE_NAMESPACE >/dev/null 2>&1; then
+        echo "Existing ConfigMap found. Deleting for full replace..."
+        kubectl delete configmap $BACKEND_CONFIGMAP_NAME -n $KUBE_NAMESPACE
+      fi
+
+      kubectl create configmap $BACKEND_CONFIGMAP_NAME \
+        --from-literal=PROJECT_NAME="${PROJECT_NAME:-TimeFact}" \
+        --from-literal=BACKEND_CORS_ORIGINS="${BACKEND_CORS_ORIGINS:-[\"http://timefact.didim365.ai\"]}" \
+        --from-literal=SECRET_KEY="${SECRET_KEY:-TimeFact2601!}" \
+        --from-literal=DATABASE_URL="${DATABASE_URL:-sqlite+aiosqlite:////data/timefact.db}" \
+        --namespace=$KUBE_NAMESPACE
+
+      echo "ConfigMap created/replaced from variables."
+
+  script:
+    - echo "Checking Kubernetes Deployment..."
+    - echo "Namespace - $KUBE_NAMESPACE"
+    - echo "Deployment - $BACKEND_DEPLOYMENT_NAME"
+    - echo "Container - $BACKEND_CONTAINER_NAME"
+    - echo "New Image - $NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:$BACKEND_IMAGE_TAG"
+
+    # Deployment 존재 여부 확인 및 생성/업데이트
+    - |
+      if kubectl get deployment $BACKEND_DEPLOYMENT_NAME -n $KUBE_NAMESPACE >/dev/null 2>&1; then
+        echo "Deployment exists. Updating image and environment variables..."
+        # Update both main container and init container with same image tag
+        kubectl set image deployment/$BACKEND_DEPLOYMENT_NAME $BACKEND_CONTAINER_NAME=$NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:$BACKEND_IMAGE_TAG init-db=$NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:$BACKEND_IMAGE_TAG -n $KUBE_NAMESPACE
+        
+        # imagePullSecrets 설정 확인 및 업데이트
+        if ! kubectl get deployment $BACKEND_DEPLOYMENT_NAME -n $KUBE_NAMESPACE -o jsonpath='{.spec.template.spec.imagePullSecrets[*].name}' | grep -q "$BACKEND_IMAGE_PULL_SECRET"; then
+          echo "Adding imagePullSecrets to existing deployment..."
+          kubectl patch deployment $BACKEND_DEPLOYMENT_NAME -n $KUBE_NAMESPACE --type='json' -p='[{"op": "add", "path": "/spec/template/spec/imagePullSecrets", "value": [{"name": "'$BACKEND_IMAGE_PULL_SECRET'"}]}]'
+        fi
+
+        # Volume Mount 업데이트 (patch가 복잡하므로 존재하는 경우 set volume 사용 또는 전체 적용 권장하지만 여기서는 patch 시도)
+        # 1. Volume 추가
+        kubectl patch deployment $BACKEND_DEPLOYMENT_NAME -n $KUBE_NAMESPACE --type='json' -p='[{"op": "add", "path": "/spec/template/spec/volumes", "value": [{"name": "timefact-backend-data", "persistentVolumeClaim": {"claimName": "timefact-backend-pvc"}}]}]' || true
+        # 2. Volume Mount 추가
+        kubectl patch deployment $BACKEND_DEPLOYMENT_NAME -n $KUBE_NAMESPACE --type='json' -p='[{"op": "add", "path": "/spec/template/spec/containers/0/volumeMounts", "value": [{"name": "timefact-backend-data", "mountPath": "/data"}]}]' || true
+
+        # 3. Update init container command to use sync initial_data.py
+        kubectl patch deployment $BACKEND_DEPLOYMENT_NAME -n $KUBE_NAMESPACE --type='json' -p='[{"op": "replace", "path": "/spec/template/spec/initContainers/0/command", "value": ["sh", "-c", "echo \"Running migrations...\" && uv run alembic upgrade head && uv run python initial_data.py && echo \"Database initialization completed.\""]}]' || true
+
+      else
+        echo "Deployment does not exist. Creating new deployment..."
+        cat <<EOF | kubectl apply -f -
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: $BACKEND_DEPLOYMENT_NAME
+        namespace: $KUBE_NAMESPACE
+        labels:
+          app: $BACKEND_DEPLOYMENT_NAME
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: $BACKEND_DEPLOYMENT_NAME
+        template:
+          metadata:
+            labels:
+              app: $BACKEND_DEPLOYMENT_NAME
+          spec:
+            initContainers:
+            - name: init-db
+              image: $NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:$BACKEND_IMAGE_TAG
+              command: ["sh", "-c", "echo \"Running migrations...\" && uv run alembic upgrade head && uv run python initial_data.py && echo \"Database initialization completed.\""]
+              envFrom:
+              - configMapRef:
+                  name: $BACKEND_CONFIGMAP_NAME
+              volumeMounts:
+              - name: timefact-backend-data
+                mountPath: /data
+            containers:
+            - name: $BACKEND_CONTAINER_NAME
+              image: $NCP_REGISTRY_URL/$BACKEND_IMAGE_NAME:$BACKEND_IMAGE_TAG
+              ports:
+              - containerPort: $BACKEND_SERVICE_PORT
+                name: http
+              envFrom:
+              - configMapRef:
+                  name: $BACKEND_CONFIGMAP_NAME
+              volumeMounts:
+              - name: timefact-backend-data
+                mountPath: /data
+            volumes:
+            - name: timefact-backend-data
+              persistentVolumeClaim:
+                claimName: timefact-backend-pvc
+            imagePullSecrets:
+            - name: $BACKEND_IMAGE_PULL_SECRET
+      EOF
+      fi
+
+      # 환경 변수 추가 (ConfigMap)
+      echo "Adding environment variables from ConfigMap..."
+      kubectl set env deployment/$BACKEND_DEPLOYMENT_NAME \
+        --from=configmap/$BACKEND_CONFIGMAP_NAME \
+        -n $KUBE_NAMESPACE
+
+    # Service 생성 또는 업데이트
+    - echo "Checking Kubernetes Service..."
+    - |
+      if kubectl get service $BACKEND_SERVICE_NAME -n $KUBE_NAMESPACE >/dev/null 2>&1; then
+        echo "Service exists. Checking if update is needed..."
+        EXISTING_PORT=$(kubectl get service $BACKEND_SERVICE_NAME -n $KUBE_NAMESPACE -o jsonpath='{.spec.ports[0].targetPort}')
+        if [ "$EXISTING_PORT" != "$BACKEND_SERVICE_PORT" ]; then
+          echo "Service port differs. Updating service..."
+          kubectl patch service $BACKEND_SERVICE_NAME -n $KUBE_NAMESPACE --type='json' -p='[{"op": "replace", "path": "/spec/ports/0/targetPort", "value": '$BACKEND_SERVICE_PORT'}]'
+        else
+          echo "Service exists with correct configuration. Skipping update."
+        fi
+      else
+        echo "Service does not exist. Creating new service..."
+        kubectl expose deployment $BACKEND_DEPLOYMENT_NAME \
+          --name=$BACKEND_SERVICE_NAME \
+          --port=$BACKEND_SERVICE_PORT \
+          --target-port=$BACKEND_SERVICE_PORT \
+          --protocol=TCP \
+          --type=ClusterIP \
+          --namespace=$KUBE_NAMESPACE
+        echo "Service created."
+      fi
+
+    # 배포 상태 확인
+    - kubectl rollout status deployment/$BACKEND_DEPLOYMENT_NAME -n $KUBE_NAMESPACE
+  only:
+    - main
+    - master
